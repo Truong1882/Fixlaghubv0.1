@@ -1,0 +1,303 @@
+-- FixLagUniversal.lua
+-- Mục đích: giảm lag & giảm đồ họa cho mọi game Roblox,
+-- vẫn giữ hiệu ứng vật phẩm/NPC/players, hiển thị title 1->10 rồi "Thành công" màu xanh lá.
+-- Chạy bằng executor (syn, krnl, fluxus...); các lệnh nguy cơ không tồn tại được bọc bởi pcall.
+
+local Players = game:GetService("Players")
+local Lighting = game:GetService("Lighting")
+local Workspace = game:GetService("Workspace")
+local RunService = game:GetService("RunService")
+local StarterGui = game:GetService("StarterGui")
+
+local localPlayer = Players.LocalPlayer
+
+-- ===== UI Title tiến trình (1 -> 10) rồi "Thành công" màu xanh lá =====
+local function createProgressTitle()
+    local screenGui = Instance.new("ScreenGui")
+    screenGui.Name = "FixLagProgressUI"
+    screenGui.ResetOnSpawn = false
+
+    local frame = Instance.new("Frame")
+    frame.Size = UDim2.fromScale(0.3, 0.12)
+    frame.Position = UDim2.fromScale(0.35, 0.04)
+    frame.AnchorPoint = Vector2.new(0, 0)
+    frame.BackgroundTransparency = 1
+    frame.Parent = screenGui
+
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.fromScale(1, 1)
+    label.Position = UDim2.fromScale(0, 0)
+    label.BackgroundTransparency = 1
+    label.TextScaled = true
+    label.Font = Enum.Font.GothamBold
+    label.TextColor3 = Color3.fromRGB(255,255,255)
+    label.Text = "0"
+    label.Parent = frame
+
+    -- Try to put in PlayerGui, otherwise in CoreGui via SetCore (some executors)
+    if localPlayer and localPlayer:FindFirstChild("PlayerGui") then
+        screenGui.Parent = localPlayer.PlayerGui
+    else
+        -- fallback: use StarterGui:SetCore
+        pcall(function()
+            StarterGui:SetCore("GuiMakeNoise", {Instance = screenGui}) -- harmless attempt
+        end)
+        screenGui.Parent = game:GetService("CoreGui") -- some executors allow this
+    end
+
+    -- tiến trình 1..10
+    for i = 1, 10 do
+        label.Text = tostring(i)
+        label.TextColor3 = Color3.fromRGB(255,255,255)
+        wait(0.12)
+    end
+
+    label.Text = "Thành công"
+    label.TextColor3 = Color3.fromRGB(28, 180, 0) -- xanh lá
+    wait(1.8)
+
+    -- Ẩn UI dần
+    for a = 1, 10 do
+        label.TextTransparency = a/10
+        frame.BackgroundTransparency = a/10
+        wait(0.03)
+    end
+    pcall(function() screenGui:Destroy() end)
+end
+
+-- ===== Các thao tác giảm đồ họa an toàn (không xóa particle emitter mặc định, không chạm tới player/npc textures) =====
+local function optimizeLightingAndEffects()
+    -- Tắt các effect nặng trong Lighting nếu có
+    pcall(function()
+        Lighting.GlobalShadows = false
+    end)
+
+    local disableEffectClasses = {
+        "BloomEffect",
+        "ColorCorrectionEffect",
+        "DepthOfFieldEffect",
+        "SunRaysEffect",
+        "BlurEffect",
+        "Sky",        -- Sky có thể nặng (giải pháp: destroy hoặc giảm)
+        "Atmosphere"
+    }
+
+    for _, obj in ipairs(Lighting:GetChildren()) do
+        local class = obj.ClassName
+        for _, c in ipairs(disableEffectClasses) do
+            if class == c then
+                pcall(function()
+                    -- Nếu là Sky hoặc Atmosphere, destroy để giảm tài nguyên
+                    if class == "Sky" or class == "Atmosphere" then
+                        obj:Destroy()
+                    else
+                        if obj:IsA("Instance") and obj.Enabled ~= nil then
+                            obj.Enabled = false
+                        end
+                    end
+                end)
+            end
+        end
+    end
+
+    -- Giảm các thiết lập ánh sáng / sương / ambient
+    pcall(function()
+        Lighting.Brightness = 1
+        Lighting.OutdoorAmbient = Color3.fromRGB(170,170,170)
+        Lighting.FogEnd = math.max(10000, Lighting.FogEnd or 10000) -- de-emphasize fog rendering cost
+    end)
+
+    -- Terrain: giảm hiệu ứng nước nếu có
+    local terrain = Workspace:FindFirstChildOfClass("Terrain")
+    if terrain then
+        pcall(function()
+            -- Một số property có thể tồn tại tùy version / game
+            if terrain:IsA("Terrain") then
+                if rawget(terrain, "WaterWaveSize") ~= nil then
+                    terrain.WaterWaveSize = 0
+                end
+                if rawget(terrain, "WaterWaveSpeed") ~= nil then
+                    terrain.WaterWaveSpeed = 0
+                end
+                if rawget(terrain, "WaterReflectance") ~= nil then
+                    terrain.WaterReflectance = 0
+                end
+                if rawget(terrain, "WaterTransparency") ~= nil then
+                    terrain.WaterTransparency = math.clamp(terrain.WaterTransparency, 0.4, 1)
+                end
+            end
+        end)
+    end
+end
+
+-- ===== Giảm shadow cast & giảm quality trên các BasePart =====
+local function reducePartShadows()
+    -- Tắt cast shadow cho hầu hết parts để giảm chi phí render
+    -- Giữ nguyên cho parts có Humanoid (vì có thể là players/NPC) và cho các object tên chứa "Item" hoặc "Weapon" (cố gắng giữ item rõ)
+    for _, obj in ipairs(Workspace:GetDescendants()) do
+        pcall(function()
+            if obj:IsA("BasePart") then
+                local keep = false
+                -- Nếu part là thuộc model chứa Humanoid (player/NPC), giữ nguyên
+                local anc = obj
+                while anc and anc ~= Workspace do
+                    if anc:FindFirstChildWhichIsA and anc:FindFirstChildWhichIsA("Humanoid") then
+                        keep = true
+                        break
+                    end
+                    anc = anc.Parent
+                end
+                -- Nếu tên chứa "Item" hoặc "Pickup" hoặc "Weapon" thường là đồ, giữ
+                local nameLower = tostring(obj.Name):lower()
+                if nameLower:match("item") or nameLower:match("pickup") or nameLower:match("weapon") or nameLower:match("fruit") then
+                    keep = true
+                end
+
+                if not keep then
+                    obj.CastShadow = false
+                end
+            end
+        end)
+    end
+
+    -- Giữ một listener để xử lý các parts mới tạo (tránh bỏ qua khi spawn mới)
+    Workspace.DescendantAdded:Connect(function(d)
+        pcall(function()
+            if d:IsA("BasePart") then
+                local keep = false
+                local anc = d
+                while anc and anc ~= Workspace do
+                    if anc:FindFirstChildWhichIsA and anc:FindFirstChildWhichIsA("Humanoid") then
+                        keep = true
+                        break
+                    end
+                    anc = anc.Parent
+                end
+                local nameLower = tostring(d.Name):lower()
+                if nameLower:match("item") or nameLower:match("pickup") or nameLower:match("weapon") or nameLower:match("fruit") then
+                    keep = true
+                end
+                if not keep then
+                    d.CastShadow = false
+                end
+            end
+        end)
+    end)
+end
+
+-- ===== Giảm một số effects render nặng trong workspace (nhưng KHÔNG xóa particle emitter/trail của items/players) =====
+local function reduceWorkspaceEffects()
+    -- Không xóa ParticleEmitter/Trail/Fire nếu chúng nằm trong mô hình có Humanoid hoặc tên chứa "Item"
+    -- Tuy nhiên, nếu effect thuộc môi trường (ví dụ object name "MapParticles" hoặc "Weather") thì giảm hoặc destroy.
+    for _, obj in ipairs(Workspace:GetDescendants()) do
+        pcall(function()
+            local cls = obj.ClassName
+            if cls == "ParticleEmitter" or cls == "Trail" then
+                -- kiểm tra ancestor có Humanoid hoặc tên chứa item (nếu có => giữ)
+                local anc = obj
+                local keep = false
+                while anc and anc ~= Workspace do
+                    if anc:FindFirstChildWhichIsA and anc:FindFirstChildWhichIsA("Humanoid") then
+                        keep = true; break
+                    end
+                    local lname = tostring(anc.Name):lower()
+                    if lname:match("item") or lname:match("pickup") or lname:match("weapon") or lname:match("fruit") or lname:match("npc") then
+                        keep = true; break
+                    end
+                    anc = anc.Parent
+                end
+                if not keep then
+                    -- giảm emission/rate thay vì destroy
+                    if obj:IsA("ParticleEmitter") then
+                        if obj.Rate then
+                            obj.Rate = NumberRange.new(math.clamp( (obj.Rate.Max or 10)/4, 1, 200))
+                        end
+                        if obj.Lifetime then
+                            local lt = obj.Lifetime
+                            obj.Lifetime = NumberRange.new(math.clamp((lt.Min or 1)/1.5, 0.1, 10))
+                        end
+                    elseif obj:IsA("Trail") then
+                        pcall(function() obj.Enabled = false end)
+                    end
+                end
+            end
+
+            -- Nếu có heavy-ish objects tên liên quan weather/effects, loại nhẹ
+            local lname = tostring(obj.Name):lower()
+            if (lname:match("rain") or lname:match("snow") or lname:match("storm") or lname:match("weather")) and not obj:FindFirstChildWhichIsA("Humanoid") then
+                pcall(function() obj:Destroy() end)
+            end
+        end)
+    end
+end
+
+-- ===== Thực thi các bước tối ưu một cách an toàn =====
+local function runAllOptimizations()
+    -- Create progress UI in coroutine so it doesn't block heavy ops
+    spawn(function()
+        pcall(createProgressTitle)
+    end)
+
+    pcall(optimizeLightingAndEffects)
+    wait(0.06)
+    pcall(reducePartShadows)
+    wait(0.06)
+    pcall(reduceWorkspaceEffects)
+
+    -- cố gắng giảm frame cap nếu executor hỗ trợ (pcall vì không phải tất cả đều có)
+    pcall(function()
+        if syn and syn.set_thread_identity then
+            -- không bắt buộc: cố gắng giảm work? (legacy placeholder)
+        end
+    end)
+end
+
+-- ===== Bật tính năng: chạy luôn =====
+runAllOptimizations()
+
+-- ===== Tùy chọn: Giữ chạy ở background để xử lý object mới spawn =====
+-- Listener để tự động tối ưu object new
+Workspace.DescendantAdded:Connect(function(d)
+    -- Chỉ chạy nhanh các cleanup nhỏ, tránh tác động tới player/NPC
+    pcall(function()
+        if d:IsA("BasePart") then
+            local keep = false
+            local anc = d
+            while anc and anc ~= Workspace do
+                if anc:FindFirstChildWhichIsA and anc:FindFirstChildWhichIsA("Humanoid") then
+                    keep = true; break
+                end
+                local lname = tostring(anc.Name):lower()
+                if lname:match("item") or lname:match("pickup") or lname:match("weapon") or lname:match("fruit") then
+                    keep = true; break
+                end
+                anc = anc.Parent
+            end
+            if not keep then
+                d.CastShadow = false
+            end
+        elseif d.ClassName == "ParticleEmitter" then
+            -- xử lý nhẹ như trên
+            local anc = d
+            local keep = false
+            while anc and anc ~= Workspace do
+                if anc:FindFirstChildWhichIsA and anc:FindFirstChildWhichIsA("Humanoid") then
+                    keep = true; break
+                end
+                local lname = tostring(anc.Name):lower()
+                if lname:match("item") or lname:match("pickup") or lname:match("weapon") or lname:match("fruit") or lname:match("npc") then
+                    keep = true; break
+                end
+                anc = anc.Parent
+            end
+            if not keep then
+                pcall(function()
+                    if d.Rate then d.Rate = NumberRange.new(math.clamp((d.Rate.Max or 10)/4,1,200)) end
+                end)
+            end
+        end
+    end)
+end)
+
+-- Kết thúc script
+return true
